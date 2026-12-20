@@ -13,7 +13,11 @@ Per pass, upstream:
     <=F FX requests        (F = distinct non-USD currencies among tracked
                             tickers — see [fetch_fx_rate] — 0 once everyone
                             tracked trades in USD)
-    N ADS-B requests      (N = tracked aircraft, only when due)
+    1-5 ADS-B requests    (one per source, each covering every tracked
+                           aircraft the sources before it didn't have, plus
+                           a registration lookup per readsb source for
+                           whatever is still missing, only when due — see
+                           [fetch_aircraft])
     0 AIS requests        (vessel positions are read from ais_cache.json,
                            written by ais_listener.py — see that file. This
                            worker never talks to AIS.)
@@ -436,6 +440,14 @@ class Holding:
 
 
 @dataclass
+class Aircraft:
+    icao_hex: str                   # 24-bit Mode S address, lowercase hex
+    tail: str | None = None         # registration, used for the lookup fallback
+    tail_verified: bool = False     # see holdings.example.json
+    type: str | None = None         # e.g. "Gulfstream G800"; for readers, not published
+
+
+@dataclass
 class Subject:
     id: str
     name: str
@@ -444,9 +456,9 @@ class Subject:
     private_stakes_usd: float = 0.0   # last-round marks, maintained by hand
     cash_usd: float = 0.0
     liabilities_usd: float = 0.0
-    icao_hex: str | None = None
-    tail: str | None = None
-    tail_verified: bool = False
+    # Every aircraft on file, in holdings.json order; see flight_status() for
+    # which one the app is shown.
+    aircraft: list[Aircraft] = field(default_factory=list)
     mmsi: str | None = None
     imo: str | None = None          # second identifier, see fetch_aircraft()'s
                                      # tail fallback for the plane-side mirror
@@ -764,170 +776,160 @@ def format_ais_eta(eta: dict | None, now: int) -> str | None:
     return date_part
 
 
-def _fetch_readsb_style(url: str, icao_hex: str, source_label: str) -> dict | None:
-    """
-    Shared parser for adsb.lol's and adsb.fi's `{"ac": [...]}`
-    ("readsb"/tar1090) response shape — the same source format the client's
-    `parseReadsbAircraft` (LiveTracking.kt) already reads. Returns the
-    matching aircraft's raw record (alt_baro/lat/lon/track — the same keys
-    [flight_status] already expects from [fetch_aircraft]), or None if this
-    source has nothing for this hex right now. One request per call, never a
-    tight loop — be a good citizen to these free community feeds.
+ADSB_SOURCES = (
+    # (base URL, label for stderr, path segment for a registration lookup)
+    #
+    # adsb.lol stays first: it's the proven source for the whole roster.
+    # adsb.fi (added 2026-09-23) is a second, independently run community
+    # aggregator with genuinely different receivers but the same "readsb"
+    # response shape, so it's tried right after. The two disagree on the
+    # registration path: adsb.lol (a readsb-api fork, like airplanes.live/
+    # ADS-B One) uses /v2/reg/, adsb.fi its own /v2/registration/ (calling
+    # adsb.fi with /v2/reg/ 400s outright rather than coming up empty). Both
+    # agree on /v2/hex/, and both accept a comma-separated list there and
+    # on their registration path (checked 2026-12-20).
+    ("https://api.adsb.lol", "adsb", "reg"),
+    ("https://opendata.adsb.fi/api", "adsbfi", "registration"),
+)
 
-    This deliberately does NOT check the record's `type` field (readsb's
-    source-quality enum: adsb_icao, mlat, tisb_icao, other, ...) before
-    accepting it — an MLAT-derived position (ground stations triangulating
-    an aircraft rather than reading its own broadcast position) is still a
-    real, current position for a real aircraft, and this app has no need
-    to distinguish "how" a fix was obtained from "whether" one exists. Ruled
-    out one plausible-sounding theory here: readsb's `~`-prefixed `hex`
-    values mark a non-ICAO address space, not MLAT specifically (confirmed
-    against readsb's own source), so there was never a hex-matching quirk
-    silently dropping MLAT fixes either — nothing to fix there, just
-    confirming (and now documenting) that every source type readsb reports
-    was already being accepted here.
+
+def _readsb_lookup(base_url: str, segment: str, keys: list[str], source_label: str) -> list[dict]:
     """
+    One request to a readsb-style API (adsb.lol, adsb.fi) for several hexes
+    or registrations at once, `/v2/<segment>/<key>,<key>,...`. Returns the
+    raw aircraft records it has right now (the same `{"ac": [...]}` shape
+    the client's `parseReadsbAircraft` in LiveTracking.kt reads; adsb.fi
+    names the list `aircraft` on some endpoints, so both are accepted), or
+    [] on any failure, which is logged. The caller matches records back to
+    what it asked for, since a source simply leaves out whatever it doesn't
+    have.
+
+    Every source type readsb reports is accepted, MLAT included: an
+    MLAT-derived position (ground stations triangulating an aircraft rather
+    than reading its own broadcast position) is still a real, current
+    position, and this app has no need to tell "how" a fix was obtained
+    from "whether" one exists. readsb's `~`-prefixed `hex` values mark a
+    non-ICAO address space, not MLAT (confirmed against readsb's source),
+    so they can never collide with a tracked ICAO hex either.
+    """
+    if not keys:
+        return []
+    joined = ",".join(urllib.parse.quote(k) for k in keys)
     try:
-        data = get_json(url)
+        data = get_json(f"{base_url}/v2/{segment}/{joined}")
     except Exception as exc:                      # noqa: BLE001
-        print(f"[{source_label}] {icao_hex}: {exc}", file=sys.stderr)
-        return None
-    for entry in data.get("ac") or []:
-        if str(entry.get("hex", "")).lower() == icao_hex.lower():
-            return entry
-    return None
+        print(f"[{source_label}] {','.join(keys)}: {exc}", file=sys.stderr)
+        return []
+    return list(data.get("ac") or data.get("aircraft") or [])
 
 
-def _fetch_by_registration(tail: str, source_label: str, base_url: str, reg_segment: str = "reg") -> dict | None:
+def _opensky_lookup(hexes: list[str]) -> dict[str, dict]:
     """
-    Registration/tail-number fallback, tried only when every hex-keyed
-    source above came up empty for this pass and this subject has a known
-    tail. The one real gap this closes: some private jets broadcast under a
-    temporary, anonymized ICAO address (the FAA's "PIA" — Privacy ICAO
-    Address — program exists specifically so an aircraft's normal hex
-    doesn't show up in public trackers, which is exactly the situation a
-    second identifier is for) — hex-based lookup can never find that
-    aircraft under its usual address, but the aggregator's own
-    registration index still resolves the same physical airframe.
-
-    Unlike `_fetch_readsb_style`, no client-side re-matching against a
-    returned field is needed: the endpoint itself is scoped to this one
-    registration, same `{"ac": [...]}` shape as the hex endpoints — so
-    whatever comes back in `ac[0]` — if anything — is already the right
-    aircraft.
-
-    `reg_segment` exists because adsb.lol (a readsb-api fork, like
-    airplanes.live/ADS-B One) and adsb.fi (its own independent
-    implementation) don't actually agree on this path: adsb.lol's is
-    `/v2/reg/{tail}`, but adsb.fi's is `/v2/registration/{tail}` — calling
-    adsb.fi with `/v2/reg/` 400s outright rather than just coming up empty,
-    which is what tipped this off (both APIs' hex endpoints do agree, at
-    `/v2/hex/`).
+    OpenSky Network's `/states/all` for several icao24 addresses in one
+    request (the parameter repeats once per address), the same public
+    schema the client's [OpenSkyClient] relies on (index 0 = icao24, 5/6 =
+    lon/lat, 8 = on_ground, 10 = true track). Each state is adapted into the
+    alt_baro/lat/lon/track shape the readsb sources return, so
+    [aircraft_status] never needs to know which source answered.
     """
+    if not hexes:
+        return {}
+    wanted = set(hexes)
+    query = "&".join(f"icao24={h}" for h in hexes)
     try:
-        data = get_json(f"{base_url}/v2/{reg_segment}/{urllib.parse.quote(tail)}")
+        data = get_json(f"https://opensky-network.org/api/states/all?{query}")
     except Exception as exc:                      # noqa: BLE001
-        print(f"[{source_label}] reg={tail}: {exc}", file=sys.stderr)
-        return None
-    ac_list = data.get("ac") or []
-    return ac_list[0] if ac_list else None
+        print(f"[opensky] {','.join(hexes)}: {exc}", file=sys.stderr)
+        return {}
+    out: dict[str, dict] = {}
+    for row in data.get("states") or []:
+        if not isinstance(row, list) or len(row) < 11:
+            continue
+        hex_ = str(row[0] or "").strip().lower()
+        lon, lat, on_ground, track = row[5], row[6], row[8], row[10]
+        if hex_ not in wanted or hex_ in out or lat is None or lon is None:
+            continue
+        out[hex_] = {"hex": hex_, "lat": lat, "lon": lon, "alt_baro": "ground" if on_ground else None, "track": track}
+    return out
 
 
-def _fetch_opensky(icao_hex: str) -> dict | None:
+def fetch_aircraft(fleet: list[Aircraft]) -> dict[str, dict]:
     """
-    OpenSky Network's `/states/all`, scoped to one icao24 — the same public
-    schema the client's [OpenSkyClient] already relies on (index 5/6 =
-    lon/lat, 8 = on_ground, 10 = true track). Adapted into the same
-    alt_baro/lat/lon/track shape every other source in [fetch_aircraft]
-    returns, so [flight_status] doesn't need to know which source actually
-    answered.
+    Every tracked aircraft, for everyone, in as few requests as possible:
+    free, keyless sources tried in order, each asked in ONE request for all
+    the aircraft the sources before it didn't have. A healthy pass costs a
+    single adsb.lol request however many aircraft are on file; a pass where
+    nobody is broadcasting (the usual case, since parked jets switch their
+    transponders off) costs at most five. Returns hex -> raw record
+    (alt_baro/lat/lon/track, readsb shape) for each aircraft some source has
+    right now; an aircraft nobody has is simply absent.
+
+    The redundancy matters because [aircraft_status] folds this into every
+    aircraft's persisted 7-day history: a single source's transient gap or
+    rate limit used to become a permanent "no signal" slice that nothing
+    could fix afterwards. adsb.lol and adsb.fi go first (see ADSB_SOURCES),
+    then OpenSky, a structurally different and generally sparser source.
+
+    A fourth source, airplanes.live, used to sit here too. Its public
+    `/v2/hex/` endpoint locked down in 2026 (a flat 403 telling integrators
+    to contact them for approved access, the same wall other open-source
+    trackers hit), so it never succeeded and was removed rather than left as
+    a wasted request. `_readsb_lookup` would read its response shape
+    unchanged if public access ever reopens.
+
+    Last, for aircraft still missing that have a tail number on file, a
+    registration lookup on adsb.lol and adsb.fi. This covers an aircraft
+    broadcasting under a temporary or anonymized ICAO address (the FAA's
+    PIA, Privacy ICAO Address, program exists so an aircraft's normal hex
+    doesn't show up in public trackers) whenever the aggregator's own
+    registration index still resolves the airframe. Records are matched
+    back by their `r` (registration) field. OpenSky has no registration
+    lookup, so it isn't part of this fallback.
     """
-    try:
-        data = get_json(f"https://opensky-network.org/api/states/all?icao24={icao_hex.lower()}")
-    except Exception as exc:                      # noqa: BLE001
-        print(f"[opensky] {icao_hex}: {exc}", file=sys.stderr)
-        return None
-    states = data.get("states") or []
-    if not states:
-        return None
-    row = states[0]
-    lon, lat, on_ground, track = row[5], row[6], row[8], row[10]
-    if lat is None or lon is None:
-        return None
-    return {"lat": lat, "lon": lon, "alt_baro": "ground" if on_ground else None, "track": track}
+    wanted = sorted({a.icao_hex for a in fleet})
+    found: dict[str, dict] = {}
+
+    for base_url, label, _ in ADSB_SOURCES:
+        todo = [h for h in wanted if h not in found]
+        if not todo:
+            break
+        for entry in _readsb_lookup(base_url, "hex", todo, label):
+            hex_ = str(entry.get("hex", "")).lower()
+            if hex_ in todo and hex_ not in found:
+                found[hex_] = entry
+
+    todo = [h for h in wanted if h not in found]
+    if todo:
+        found.update(_opensky_lookup(todo))
+
+    hex_by_tail = {a.tail.upper(): a.icao_hex for a in fleet if a.tail}
+    for base_url, label, reg_segment in ADSB_SOURCES:
+        tails = [t for t, h in hex_by_tail.items() if h not in found]
+        if not tails:
+            break
+        for entry in _readsb_lookup(base_url, reg_segment, tails, f"{label}-reg"):
+            hex_ = hex_by_tail.get(str(entry.get("r") or "").strip().upper())
+            if hex_ and hex_ not in found:
+                found[hex_] = entry
+
+    return found
 
 
-def fetch_aircraft(icao_hex: str, tail: str | None = None) -> dict | None:
-    """
-    Free, keyless sources, tried in order, stopping at the first one that
-    actually has this aircraft right now — the same redundancy the client
-    already applies to the live in-app position dot (see
-    `LiveFlightTracker` in LiveTracking.kt), extended here to the source that
-    matters more: this function's return value gets permanently folded into
-    every person's persisted 7-day locationBreakdown/recentStops history
-    below, so a single source's transient gap or rate limit used to become a
-    permanent "NO_SIGNAL" slice nothing could ever fix retroactively once it
-    was written.
-
-    adsb.lol stays first since it's the proven, already-working source for
-    the rest of the roster. adsb.fi (added 2026-09-23) is a second,
-    independently-run community aggregator of the same "readsb" shape —
-    genuinely different receivers than adsb.lol's, so it's tried right
-    after rather than lumped in with OpenSky, which is a structurally
-    different, generally sparser source and stays last. A healthy poll
-    still costs exactly one request; each later source only ever fires when
-    everything before it came up empty.
-
-    A fourth source, airplanes.live, used to sit here too. Their public
-    `/v2/hex/` endpoint has since locked down (returns a flat 403 telling
-    integrators to contact them for approved access — confirmed against
-    other open-source trackers hitting the exact same wall in 2026, not just
-    a transient block), so it never succeeds anymore. Keeping it in the
-    chain cost a wasted request and a stderr line on every single miss for
-    no actual redundancy, so it's removed rather than left as dead weight.
-    If they ever reopen public access, `_fetch_readsb_style` still works
-    unchanged for their response shape — just add a call back in here.
-
-    If every hex-keyed source above comes up empty and `tail` is known, one
-    last try: a registration-based lookup on adsb.lol and adsb.fi (see
-    `_fetch_by_registration`'s doc comment for why this can succeed when
-    every hex-based attempt just failed — a temporary/anonymized ICAO
-    address). OpenSky's public API has no equivalent registration lookup,
-    so it's not part of this fallback.
-    """
-    ac = _fetch_readsb_style(f"https://api.adsb.lol/v2/hex/{icao_hex.lower()}", icao_hex, "adsb")
-    if ac is not None:
-        return ac
-
-    ac = _fetch_readsb_style(f"https://opendata.adsb.fi/api/v2/hex/{icao_hex.lower()}", icao_hex, "adsbfi")
-    if ac is not None:
-        return ac
-
-    ac = _fetch_opensky(icao_hex)
-    if ac is not None:
-        return ac
-
-    if tail:
-        ac = _fetch_by_registration(tail, "adsb-reg", "https://api.adsb.lol")
-        if ac is not None:
-            return ac
-
-        ac = _fetch_by_registration(tail, "adsbfi-reg", "https://opendata.adsb.fi/api", reg_segment="registration")
-        if ac is not None:
-            return ac
-
-    return None
-
-
-def flight_status(
-    subject: Subject,
-    prev: dict,
+def aircraft_status(
+    aircraft: Aircraft,
+    ac: dict | None,
+    memory: dict,
     airports,
     countries,
     now: int,
-    lifetime_airports: dict | None = None,
-) -> dict | None:
+) -> dict:
     """
+    One aircraft's status for this pass, from `ac` (its record from
+    [fetch_aircraft], None when no source has it right now) and `memory`
+    (its own entry in state["flights"], updated in place). A person can
+    have several aircraft on file; [flight_status] runs this for each of
+    them and picks which one to publish.
+
     - state and departure are live, straight off ADS-B
     - arrival is filled in once the aircraft is on the ground — that's the
       earliest this data source can know it, not a deliberate delay
@@ -946,13 +948,10 @@ def flight_status(
       adding a second copy here would mean committing an in-flight
       coordinate to git history every few minutes. See general_location()
       and Models.kt's currentLat doc comment for the full reasoning.
+
+    The payload has no lifetimeLocations: that tally belongs to the person,
+    not the aircraft, and [flight_status] adds it.
     """
-    if not subject.icao_hex:
-        return None
-
-    ac = fetch_aircraft(subject.icao_hex, tail=subject.tail)
-    memory = prev.get(subject.icao_hex, {})
-
     alt = ac.get("alt_baro") if ac else None
     on_ground = (alt == "ground") or (isinstance(alt, (int, float)) and alt < 500)
     state = "UNKNOWN" if ac is None else ("ON_GROUND" if on_ground else "AIRBORNE")
@@ -1110,45 +1109,9 @@ def flight_status(
     )
     # ----------------------------------------------------------------------
 
-    # --- lifetime tally (never pruned) -------------------------------------
-    # A permanent counterpart to location_breakdown above, alongside the
-    # existing 7-day view rather than instead of it. `samples`/`kept` get
-    # rewritten every pass, trimmed to HISTORY_WINDOW_SECONDS — accumulating
-    # from them here would mean re-deriving history that's already been
-    # thrown away. Instead this keeps its own tiny cursor (the bucket and
-    # timestamp as of the *previous* call) independent of the 7-day
-    # machinery, and folds the elapsed real time between then and now into
-    # whichever real airport was active over that interval, the moment this
-    # pass's bucket is computed. Only real airports accumulate — see
-    # NON_LOCATION_FLIGHT_BUCKETS — so "in flight"/"no signal"/"signal lost"
-    # time never gets misattributed to a place. Keyed by subject.id (not
-    # icao_hex) at the build_snapshot() call site, so it survives even a
-    # tail/aircraft swap: a "lifetime" figure that reset every time someone
-    # chartered a different plane would defeat the point of calling it that.
-    if lifetime_airports is not None:
-        prev_bucket = memory.get("lifetime_cursor_bucket")
-        prev_t = memory.get("lifetime_cursor_t")
-        if (
-            prev_bucket is not None
-            and prev_bucket not in NON_LOCATION_FLIGHT_BUCKETS
-            and prev_t is not None
-            and now > prev_t
-        ):
-            entry = lifetime_airports.setdefault(
-                prev_bucket,
-                {"totalSeconds": 0, "firstSeenEpoch": prev_t, "lastSeenEpoch": prev_t},
-            )
-            entry["totalSeconds"] += now - prev_t
-            entry["lastSeenEpoch"] = now
-        if bucket != "NO_SIGNAL":
-            memory["lifetime_cursor_bucket"] = bucket
-            memory["lifetime_cursor_t"] = now
-    # ----------------------------------------------------------------------
-
     if state != "UNKNOWN":
         memory["state"] = state
         memory["last_seen"] = now
-    prev[subject.icao_hex] = memory
 
     airborne = state == "AIRBORNE"
 
@@ -1168,10 +1131,10 @@ def flight_status(
         memory["last_airborne_estimate_at"] = now
 
     return {
-        "tail": subject.tail or subject.icao_hex.upper(),
-        "icaoHex": subject.icao_hex.lower(),
+        "tail": aircraft.tail or aircraft.icao_hex.upper(),
+        "icaoHex": aircraft.icao_hex,
         "state": state,
-        "verified": bool(subject.tail_verified),
+        "verified": bool(aircraft.tail_verified),
         "departedIcao": memory.get("departed_icao"),
         "departedAtEpoch": memory.get("departed_at"),
         "arrivedIcao": memory.get("arrived_icao"),
@@ -1188,7 +1151,7 @@ def flight_status(
         # time the worker ran, looking exactly like a real, moving sighting
         # instead of the "nothing ever found" it actually was.
         "lastSeenEpoch": memory.get("last_seen", 0),
-        "liveMapUrl": f"https://globe.adsbexchange.com/?icao={subject.icao_hex.lower()}",
+        "liveMapUrl": f"https://globe.adsbexchange.com/?icao={aircraft.icao_hex}",
         # Airport granularity only — see AirportStop in Models.kt for why.
         # Read off the open stop itself, not arrived_icao — arrived_icao is
         # only ever set on an AIRBORNE->ON_GROUND transition, so it stays
@@ -1235,26 +1198,138 @@ def flight_status(
         # on) — the client should fall back to an unspecified "possibly
         # landed" in that case rather than treating None as an error.
         "probableIcao": memory.get("last_airborne_estimate_icao") if bucket == "SIGNAL_LOST" else None,
-        # Permanent, never-pruned counterpart to locationBreakdown — see the
-        # "lifetime tally" block above for how this accumulates. `location`
-        # is shared with VesselStatus.lifetimeLocations (an ICAO here, a
-        # UN/LOCODE there) since nothing else about the shape differs. Empty
-        # whenever this pass was called with lifetime_airports=None (not
-        # currently expected in production, but keeps this function callable
-        # standalone, e.g. from a test, without a lifetime store on hand).
-        "lifetimeLocations": sorted(
-            (
-                {
-                    "location": icao,
-                    "totalSeconds": v["totalSeconds"],
-                    "firstSeenEpoch": v["firstSeenEpoch"],
-                    "lastSeenEpoch": v["lastSeenEpoch"],
-                }
-                for icao, v in (lifetime_airports or {}).items()
-            ),
-            key=lambda x: -x["totalSeconds"],
-        ),
     }
+
+
+# Which of a person's aircraft [flight_status] publishes: one moving now
+# beats one parked with its transponder on, which beats one not heard this
+# pass; then the most recent sighting; then the order in holdings.json.
+_FLIGHT_STATE_RANK = {"AIRBORNE": 2, "ON_GROUND": 1, "UNKNOWN": 0}
+
+
+def flight_status(
+    subject: Subject,
+    prev: dict,
+    found: dict[str, dict],
+    airports,
+    countries,
+    now: int,
+    lifetime_entry: dict | None = None,
+) -> dict | None:
+    """
+    A person's one published aircraft card for this pass. `found` is
+    [fetch_aircraft]'s result for everyone; `prev` is state["flights"].
+
+    People switch jets: Musk moved from the G650ER this worker followed
+    until 2026-12 to a G800 and a G700, and Bezos re-registered his G650ER
+    under a new tail number. So holdings.json lists every aircraft on file
+    for a person, each one keeps its own history in state["flights"] (keyed
+    by hex, as before), and the card shows whichever was most recently
+    active (see _FLIGHT_STATE_RANK). The snapshot's `flight` keeps its
+    single-aircraft shape, so every installed app reads it unchanged; its
+    `tail` says which aircraft it is.
+
+    lifetimeLocations is the person's, not an aircraft's: a never-pruned
+    tally of time at each real airport (NON_LOCATION_FLIGHT_BUCKETS never
+    accumulate), kept in lifetime_entry["airports"]. Its cursor, the bucket
+    and time of the previous pass, now lives beside it as
+    lifetime_entry["airportCursor"] and follows the published aircraft, so
+    two parked jets never count the same hours twice. It's seeded once from
+    the per-aircraft cursor older passes kept, so existing tallies carry on.
+    With no location at all (none of the aircraft ever heard), the cursor is
+    dropped rather than left to count the silence against an old airport.
+    """
+    if not subject.aircraft:
+        return None
+
+    candidates = []
+    for order, aircraft in enumerate(subject.aircraft):
+        memory = prev.setdefault(aircraft.icao_hex, {})
+        payload = aircraft_status(aircraft, found.get(aircraft.icao_hex), memory, airports, countries, now)
+        candidates.append((order, payload))
+
+    published = max(
+        candidates,
+        key=lambda c: (_FLIGHT_STATE_RANK.get(c[1]["state"], 0), c[1]["lastSeenEpoch"] or 0, -c[0]),
+    )[1]
+
+    lifetime_airports: dict = {}
+    if lifetime_entry is not None:
+        lifetime_airports = lifetime_entry.setdefault("airports", {})
+        cursor = lifetime_entry.get("airportCursor")
+        legacy = prev.get(published["icaoHex"], {})
+        if cursor is None and legacy.get("lifetime_cursor_t") is not None:
+            cursor = {"bucket": legacy.get("lifetime_cursor_bucket"), "t": legacy["lifetime_cursor_t"]}
+        for aircraft in subject.aircraft:
+            prev[aircraft.icao_hex].pop("lifetime_cursor_bucket", None)
+            prev[aircraft.icao_hex].pop("lifetime_cursor_t", None)
+
+        if cursor and cursor.get("t") is not None and now > cursor["t"]:
+            place = cursor.get("bucket")
+            if place and place not in NON_LOCATION_FLIGHT_BUCKETS:
+                entry = lifetime_airports.setdefault(
+                    place, {"totalSeconds": 0, "firstSeenEpoch": cursor["t"], "lastSeenEpoch": cursor["t"]}
+                )
+                entry["totalSeconds"] += now - cursor["t"]
+                entry["lastSeenEpoch"] = now
+
+        if published["currentBucket"] == "NO_SIGNAL":
+            lifetime_entry.pop("airportCursor", None)
+        else:
+            lifetime_entry["airportCursor"] = {"bucket": published["currentBucket"], "t": now}
+
+    # `location` is shared with VesselStatus.lifetimeLocations (an ICAO
+    # here, a UN/LOCODE there) since nothing else about the shape differs.
+    published["lifetimeLocations"] = sorted(
+        (
+            {
+                "location": icao,
+                "totalSeconds": v["totalSeconds"],
+                "firstSeenEpoch": v["firstSeenEpoch"],
+                "lastSeenEpoch": v["lastSeenEpoch"],
+            }
+            for icao, v in lifetime_airports.items()
+        ),
+        key=lambda x: -x["totalSeconds"],
+    )
+    return published
+
+
+def trim_dropped_aircraft_lifetime(state: dict, subjects: list[Subject]) -> None:
+    """
+    For anyone whose last published aircraft is no longer on file (holdings.json
+    moved them to other tails), take back the lifetime-location time that
+    aircraft added after its last real sighting. A parked aircraft keeps
+    counting toward the person's tally on the assumption that it hasn't moved;
+    once it's dropped as not theirs, that time is an assumption about someone
+    else's plane. The real case: Musk's old G650ER went quiet at Van Nuys on
+    2026-11-17 and had added 33 days there by the time it was dropped.
+
+    Must run before flight_status() overwrites state["flight_payload"]. It
+    does nothing once that payload names an aircraft still on file, and a
+    repeat finds nothing left to take back, so it can't trim twice.
+    """
+    payloads = state.get("flight_payload") or {}
+    lifetimes = state.get("lifetime") or {}
+    for subject in subjects:
+        old = payloads.get(subject.id)
+        if not old or old.get("icaoHex") in {a.icao_hex for a in subject.aircraft}:
+            continue
+        place = old.get("currentBucket")
+        seen = old.get("lastSeenEpoch") or 0
+        entry = ((lifetimes.get(subject.id) or {}).get("airports") or {}).get(place)
+        if not entry or not seen or place in NON_LOCATION_FLIGHT_BUCKETS:
+            continue
+        since = max(seen, entry["firstSeenEpoch"])
+        extra = entry["lastSeenEpoch"] - since
+        if extra > 0:
+            entry["totalSeconds"] = max(0, entry["totalSeconds"] - extra)
+            entry["lastSeenEpoch"] = since
+            print(
+                f"[flights] {subject.id}: {old.get('tail')} is no longer on file; removed "
+                f"{extra / 86_400:.1f} days counted at {place} after it was last seen",
+                file=sys.stderr,
+            )
 
 
 # ---------------------------------------------------------------- vessels
@@ -2231,6 +2306,39 @@ def fetch_wikipedia_info(title: str) -> dict | None:
 # ---------------------------------------------------------------- build
 
 
+_ICAO_HEX = re.compile(r"[0-9a-f]{6}")
+
+
+def load_aircraft(entry: dict) -> list[Aircraft]:
+    """
+    A person's aircraft from holdings.json: the `aircraft` list, or the older
+    single icaoHex/tail/tailVerified keys as a one-item list, so a
+    holdings.json written before the list existed keeps working. An entry
+    without a valid 6-digit hex is skipped with a warning, and a repeated hex
+    is only used once.
+    """
+    raw = entry.get("aircraft")
+    if raw is None and entry.get("icaoHex"):
+        raw = [{"icaoHex": entry["icaoHex"], "tail": entry.get("tail"), "tailVerified": entry.get("tailVerified", False)}]
+    out: list[Aircraft] = []
+    for item in raw or []:
+        hex_ = str(item.get("icaoHex") or "").strip().lower()
+        if not _ICAO_HEX.fullmatch(hex_):
+            print(f"[holdings] {entry.get('id')}: skipping aircraft with bad icaoHex {item.get('icaoHex')!r}", file=sys.stderr)
+            continue
+        if any(a.icao_hex == hex_ for a in out):
+            continue
+        out.append(
+            Aircraft(
+                icao_hex=hex_,
+                tail=(str(item["tail"]).strip().upper() if item.get("tail") else None),
+                tail_verified=bool(item.get("tailVerified", False)),
+                type=item.get("type"),
+            )
+        )
+    return out
+
+
 def load_subjects() -> list[Subject]:
     with open(HOLDINGS_PATH, encoding="utf-8") as fh:
         raw = json.load(fh)
@@ -2245,9 +2353,7 @@ def load_subjects() -> list[Subject]:
                 private_stakes_usd=float(entry.get("privateStakesUsd", 0)),
                 cash_usd=float(entry.get("cashUsd", 0)),
                 liabilities_usd=float(entry.get("liabilitiesUsd", 0)),
-                icao_hex=entry.get("icaoHex"),
-                tail=entry.get("tail"),
-                tail_verified=bool(entry.get("tailVerified", False)),
+                aircraft=load_aircraft(entry),
                 mmsi=entry.get("mmsi"),
                 imo=entry.get("imo"),
                 vessel_name=entry.get("vesselName"),
@@ -2302,7 +2408,7 @@ def forget_untracked(state: dict, subjects: list[Subject]) -> None:
     if not subjects:
         return
     ids = {s.id for s in subjects}
-    hexes = {s.icao_hex.lower() for s in subjects if s.icao_hex}
+    hexes = {a.icao_hex for s in subjects for a in s.aircraft}
     mmsis = {str(s.mmsi) for s in subjects if s.mmsi}
 
     for key in PER_PERSON_STATE_KEYS:
@@ -2432,6 +2538,7 @@ def build_snapshot() -> dict:
     subjects = load_subjects()
     state = load_state()
     forget_untracked(state, subjects)
+    trim_dropped_aircraft_lifetime(state, subjects)
     migrate_news_themes(state)
     state["pass"] = state.get("pass", 0) + 1
     passes = state["pass"]
@@ -2449,6 +2556,9 @@ def build_snapshot() -> dict:
     used_unlocodes: set[str] = set()
     ais_cache = read_ais_cache()   # one local read per pass, no network call
     countries = load_countries()   # see general_location()
+    # Every tracked aircraft in one go (see fetch_aircraft), not per person.
+    flights_due = passes % FLIGHT_EVERY == 0
+    found_aircraft = fetch_aircraft([a for s in subjects for a in s.aircraft]) if flights_due else {}
 
     history = state.setdefault("history", {})
     news_cache = state.setdefault("news", {})
@@ -2490,6 +2600,11 @@ def build_snapshot() -> dict:
                         f"[history] {subject.id}: discarding malformed history entry, re-backfilling",
                         file=sys.stderr,
                     )
+                # Today's opening value came from the history being replaced
+                # (for an estimate-only person who just gained a listed stock,
+                # the old estimate), so it's recomputed from the new one below
+                # rather than showing the switch as a day's gain or loss.
+                opens.pop(subject.id, None)
                 series = backfill_history(subject, now)
                 if series:
                     print(f"[history] {subject.id}: backfilled {len(series)} points ({HISTORY_WINDOW_SECONDS // 86_400}d)")
@@ -2520,14 +2635,15 @@ def build_snapshot() -> dict:
             # Never pruned/cleared anywhere, unlike "flights"/"vessels" above.
             lifetime_entry = state.setdefault("lifetime", {}).setdefault(subject.id, {})
 
-            if passes % FLIGHT_EVERY == 0:
+            if flights_due:
                 flight = flight_status(
                     subject,
                     state.setdefault("flights", {}),
+                    found_aircraft,
                     airports,
                     countries,
                     now,
-                    lifetime_airports=lifetime_entry.setdefault("airports", {}),
+                    lifetime_entry=lifetime_entry,
                 )
                 state.setdefault("flight_payload", {})[subject.id] = flight
             else:

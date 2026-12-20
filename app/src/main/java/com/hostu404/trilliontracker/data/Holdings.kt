@@ -79,6 +79,10 @@ object Holdings {
             holdings = listOf(Holding("PLTR", 98_000_000.0)),
             privateStakesUsd = 18_200_000_000.0
         ),
+        // Anthropic Class A shares, held directly and through trusts (his
+        // Form 3 and Form 4, November 2026), since Anthropic listed on
+        // Nasdaq as ANT on 2026-11-19. Nothing hand-set left.
+        "amodei" to HoldingsInfo(holdings = listOf(Holding("ANT", 238_718_131.0))),
         // Trump Media shares (Form 4, 2026-06-19). The rest of his wealth is
         // a hand-set estimate: the published snapshot's figure is used when
         // there is one (see updateAnchors), this one only as a fallback.

@@ -8,9 +8,11 @@ import kotlin.random.Random
  * Embedded fallback snapshot so the app runs with no backend.
  *
  * Figures are Forbes': for Musk, Bezos and Zuckerberg as published
- * 1 September 2026; for Thiel, Luckey, Altman, Amodei and Trump, Forbes'
+ * 1 September 2026; for Thiel, Luckey, Altman and Trump, Forbes'
  * real-time figures of 16 October 2026 (with that day's change for Thiel;
- * none for the others). They are a starting point for the UI, not a live feed —
+ * none for the others). Amodei's is his Anthropic shares (see [Holdings])
+ * at ANT's 18 December 2026 close of $155.07, a Friday, so no day change.
+ * They are a starting point for the UI, not a live feed —
  * once [Config.SNAPSHOT_URL] is set, this is only used when the network
  * read fails.
  */
@@ -30,8 +32,8 @@ object SeedData {
         Row("musk", "Elon Musk", "SpaceX, Tesla", 892.0, 4.8),
         Row("bezos", "Jeff Bezos", "Amazon", 268.0, 0.9),
         Row("zuckerberg", "Mark Zuckerberg", "Meta", 197.0, 2.2),
+        Row("amodei", "Dario Amodei", "Anthropic", 37.0, 0.0),
         Row("thiel", "Peter Thiel", "Palantir", 36.4, 1.6),
-        Row("amodei", "Dario Amodei", "Anthropic", 15.5, 0.0),
         Row("trump", "Donald Trump", "Trump Organization", 6.6, 0.0),
         Row("luckey", "Palmer Luckey", "Anduril", 6.0, 0.0),
         Row("altman", "Sam Altman", "OpenAI", 3.2, 0.0)
@@ -113,18 +115,16 @@ object SeedData {
      * not from guessing. Anything unverified is flagged in the UI.
      */
     private fun flightFor(id: String, nowEpoch: Long): FlightStatus? = when (id) {
-        // Real, publicly reported registration + Mode S hex (both cross-
-        // corroborated across multiple independent aviation trackers — this
-        // was also the subject of extensive 2022 press coverage). The
-        // flight STATE below (airborne, these particular airports, these
-        // timestamps) is still a made-up demo scenario, not a real flight —
-        // only the tail/icaoHex identity is real. verified=true reflects
-        // confidence in that identity, not in the fabricated activity.
+        // Real registration + Mode S hex: Musk's G800 since February 2026
+        // (see backend/holdings.json; the FAA withholds its owner, so it's
+        // unverified). The flight STATE below (airborne, these particular
+        // airports, these timestamps) is still a made-up demo scenario, not a
+        // real flight — only the tail/icaoHex identity is real.
         "musk" -> FlightStatus(
-            tail = "N628TS",
-            icaoHex = "a835af",
+            tail = "N8628",
+            icaoHex = "abd9b5",
             state = FlightState.AIRBORNE,
-            verified = true,
+            verified = false,
             departedIcao = "KAUS",
             departedAtEpoch = nowEpoch - 8_040,
             arrivedIcao = null,              // not known yet — genuinely airborne
@@ -132,7 +132,7 @@ object SeedData {
             // from the backend's heading-projection heuristic, not a lookup.
             estimatedDestinationIcao = "KBFI",
             lastSeenEpoch = nowEpoch - 45,
-            liveMapUrl = Config.liveMapFor("a835af"),
+            liveMapUrl = Config.liveMapFor("abd9b5"),
             currentAirportIcao = null,        // airborne — no current location
             recentStops = listOf(
                 AirportStop(icao = "KAUS", arrivedAtEpoch = nowEpoch - 172_040, departedAtEpoch = nowEpoch - 8_040),
@@ -142,11 +142,13 @@ object SeedData {
             trackedSeconds = 520_000
         )
 
+        // His G700 (see backend/holdings.json; owner withheld, so
+        // unverified). Same split as above: real identity, demo activity.
         "bezos" -> FlightStatus(
-            tail = "N758PB",
-            icaoHex = "aa3908",
+            tail = "N11AF",
+            icaoHex = "a029e0",
             state = FlightState.ON_GROUND,
-            verified = true,
+            verified = false,
             departedIcao = "KBFI",
             departedAtEpoch = nowEpoch - 86_400,
             arrivedIcao = "KVNY",
@@ -158,7 +160,17 @@ object SeedData {
             ),
             trackedSeconds = 400_000,
             lastSeenEpoch = nowEpoch - 1_200,
-            liveMapUrl = Config.liveMapFor("aa3908")
+            liveMapUrl = Config.liveMapFor("a029e0")
+        )
+
+        // Real registration and Mode S address (see holdings.json's
+        // _comment). Identity only: no made-up flight activity.
+        "zuckerberg" -> FlightStatus(
+            tail = "N3880",
+            icaoHex = "a47b5a",
+            state = FlightState.UNKNOWN,
+            verified = false,
+            liveMapUrl = Config.liveMapFor("a47b5a")
         )
 
         // Real registration and Mode S address (see holdings.json's
@@ -307,10 +319,6 @@ object SeedData {
      */
     /** Same figures as backend/holdings.json (see its _comment for sources). */
     private fun estimateFor(id: String): WealthEstimate? = when (id) {
-        "amodei" -> WealthEstimate(
-            asOf = "2026-10-16", source = "Forbes",
-            stakes = listOf(StakeMark("Anthropic", 0.01606, 965_000_000_000.0, "2026-05-28"))
-        )
         "luckey" -> WealthEstimate(
             asOf = "2026-10-16", source = "Forbes",
             stakes = listOf(StakeMark("Anduril", 0.0984, 61_000_000_000.0, "2026-05-13"))
