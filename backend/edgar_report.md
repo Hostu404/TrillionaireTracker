@@ -19,7 +19,7 @@ before changing anything.
 
 ## Sam Altman (altman) — no edgarCik on file — skipped
 
-## Dario Amodei (amodei) — no edgarCik on file — skipped
+## Dario Amodei (amodei) — EDGAR request failed: HTTP Error 403: Forbidden
 
 ## Donald Trump (trump) — no edgarCik on file — skipped
 
